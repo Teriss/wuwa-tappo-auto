@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+claim.log
+debug_*.png
