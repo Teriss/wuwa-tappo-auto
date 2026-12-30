@@ -18,12 +18,13 @@ import ctypes
 import ctypes.wintypes
 import io
 import logging
+import math
 import os
 import re
 import sys
 import time
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -57,6 +58,10 @@ PET_WINDOW_TITLE = "DesktopCatInput"
 
 # 多尺度因子：兼容不同 DPI 或窗口缩放
 DEFAULT_SCALES = (0.67, 0.80, 0.90, 1.00, 1.10, 1.25, 1.33)
+# 单个宝箱的冷却时长（30 分钟），用于校验 OCR 倒计时是否合理
+CHEST_COOLDOWN_SEC = 30 * 60
+MAX_VALID_CD_SEC = CHEST_COOLDOWN_SEC + 5
+OCR_VERIFY_DELAY_SEC = 2.0
 
 
 def enable_dpi_awareness() -> None:
@@ -324,11 +329,11 @@ def get_self_chest_zone(anchor: Match) -> Tuple[int, int, int, int]:
 
 
 def get_self_cooldown_zone(anchor: Match) -> Tuple[int, int, int, int]:
-    """仅裁剪自己桌宠右侧的倒计时气泡区域（避免误读队友的倒计时）。"""
+    """仅裁剪自己桌宠右侧的倒计时气泡区域（尽量贴合气泡，减少背景文字干扰）。"""
     s = anchor.scale
-    left = int(round(anchor.x - 50 * s))
-    right = int(round(anchor.x + 90 * s))
-    top = int(round(anchor.y - 165 * s))
+    left = int(round(anchor.x - 20 * s))
+    right = int(round(anchor.x + 85 * s))
+    top = int(round(anchor.y - 145 * s))
     bottom = int(round(anchor.y - 15 * s))
     return (left, top, right, bottom)
 
@@ -354,17 +359,13 @@ async def _ocr_image_async(img: Image.Image) -> List[str]:
     return [line.text for line in res.lines]
 
 
-def read_cooldown_seconds(
+def _ocr_cooldown_once(
     region_img: Image.Image,
     region_origin: Tuple[int, int],
     anchor: Match,
     logger: logging.Logger,
 ) -> List[int]:
-    """使用 Windows 离线 OCR 读取自己气泡上的倒计时 (MM:SS)，返回秒数列表。"""
-    if not HAS_WIN_OCR:
-        logger.debug("未检测到 winrt OCR 组件，跳过倒计时识别。")
-        return []
-
+    """单帧 OCR 识别倒计时候选值（仅保留 00:00 ~ 30:05 范围内的值）。"""
     ox, oy = region_origin
     zl, zt, zr, zb = get_self_cooldown_zone(anchor)
     cl = max(0, zl - ox)
@@ -390,9 +391,63 @@ def read_cooldown_seconds(
         for m in _COUNTDOWN_RE.finditer(line):
             mm = int(m.group(1) + m.group(2))
             ss = int(m.group(3) + m.group(4))
-            if 0 <= mm <= 60 and 0 <= ss < 60:
-                secs.append(mm * 60 + ss)
+            total = mm * 60 + ss
+            if 0 <= mm <= 30 and 0 <= ss < 60 and total <= MAX_VALID_CD_SEC:
+                secs.append(total)
     return secs
+
+
+def verify_cooldown_pair(cds1: List[int], cds2: List[int], dt: float) -> List[int]:
+    """双帧递减校验：真实倒计时在间隔 dt 秒后必须严格递减约 dt 秒。
+    可过滤背景静态时间（如聊天时间戳 23:58）、正计时（如视频进度条）以及单帧 OCR 错字。
+    """
+    if not cds1 or not cds2 or dt <= 0:
+        return []
+    min_drop = max(1, int(dt) - 1)
+    max_drop = max(min_drop, math.ceil(dt) + 1)
+    verified: List[int] = []
+    for c2 in cds2:
+        if any(min_drop <= (c1 - c2) <= max_drop for c1 in cds1):
+            verified.append(c2)
+    return verified
+
+
+def read_cooldown_seconds(
+    region_img: Image.Image,
+    region_origin: Tuple[int, int],
+    anchor: Match,
+    pet_rect: Tuple[int, int, int, int],
+    grab_ts: float,
+    logger: logging.Logger,
+    verify_delay: float = OCR_VERIFY_DELAY_SEC,
+) -> List[int]:
+    """使用 Windows 离线 OCR 读取自己气泡上的倒计时 (MM:SS)，并做双帧递减校验。"""
+    if not HAS_WIN_OCR:
+        logger.debug("未检测到 winrt OCR 组件，跳过倒计时识别。")
+        return []
+
+    cds1 = _ocr_cooldown_once(region_img, region_origin, anchor, logger)
+    if not cds1:
+        return []
+
+    # 仅在初次识别到候选倒计时时，等待约 2 秒做二次采样校验，确认其正在真实倒数
+    elapsed = time.monotonic() - grab_ts
+    remain = verify_delay - elapsed
+    if remain > 0:
+        time.sleep(remain)
+
+    img2, origin2 = grab_pet_region(pet_rect)
+    t2 = time.monotonic()
+    cds2 = _ocr_cooldown_once(img2, origin2, anchor, logger)
+    verified = verify_cooldown_pair(cds1, cds2, t2 - grab_ts)
+    if not verified:
+        logger.debug(
+            "OCR 倒计时未通过双帧递减校验（疑似背景文字或误读），已忽略: 初次=%s, %.1fs后=%s",
+            [format_mmss(c) for c in cds1],
+            t2 - grab_ts,
+            [format_mmss(c) for c in cds2],
+        )
+    return verified
 
 
 def format_mmss(total_seconds: int) -> str:
@@ -469,6 +524,7 @@ def run_check(
 
     _, pet_rect = pet
     region_img, origin = grab_pet_region(pet_rect)
+    grab_ts = time.monotonic()
 
     anchor: Optional[Match] = None
     self_zone: Optional[Tuple[int, int, int, int]] = None
@@ -500,7 +556,7 @@ def run_check(
     min_cd: Optional[int] = None
     if not matches:
         if use_ocr and anchor is not None:
-            cds = read_cooldown_seconds(region_img, origin, anchor, logger)
+            cds = read_cooldown_seconds(region_img, origin, anchor, pet_rect, grab_ts, logger)
             if cds:
                 min_cd = min(cds)
                 logger.info("未发现可领取宝箱 | 冷却倒计时: %s (最短 %s)",
@@ -540,13 +596,62 @@ def run_check(
     if use_ocr and anchor is not None:
         time.sleep(1.5)
         after_img, after_origin = grab_pet_region(pet_rect)
-        cds = read_cooldown_seconds(after_img, after_origin, anchor, logger)
+        after_ts = time.monotonic()
+        cds = read_cooldown_seconds(after_img, after_origin, anchor, pet_rect, after_ts, logger)
         if cds:
             min_cd = min(cds)
             logger.info("领取后检测到冷却倒计时: %s (最短 %s)",
                         ", ".join(format_mmss(c) for c in cds), format_mmss(min_cd))
 
     return claimed, min_cd
+
+
+def update_claim_history(claim_history: List[float], claimed: int, now_mono: float) -> List[float]:
+    """维护最近一个冷却周期内的领取时间戳，用于校验 OCR 倒计时上限。"""
+    if claimed >= 2:
+        # 两个宝箱均已领取，重置为本次时间
+        return [now_mono]
+    if claimed == 1:
+        # 移除已完成冷却的那一条，保留尚未到期的一条，并记录本次领取
+        kept = [t for t in claim_history if now_mono - t < CHEST_COOLDOWN_SEC - 120]
+        kept.append(now_mono)
+        return kept
+    # 未领取时清理已超期超过 2 分钟的历史记录
+    return [t for t in claim_history if now_mono - t <= CHEST_COOLDOWN_SEC + 120]
+
+
+def validate_ocr_cooldown(
+    min_cd: Optional[int],
+    claim_history: List[float],
+    now_mono: float,
+    logger: logging.Logger,
+) -> Optional[int]:
+    """结合已知领取时间校验 OCR 倒计时，防止误读导致睡过下次刷新时间。"""
+    if min_cd is None:
+        return None
+    if min_cd > MAX_VALID_CD_SEC:
+        logger.warning("OCR 倒计时 %s 超出合理上限 (%s)，已忽略本次智能休眠。",
+                       format_mmss(min_cd), format_mmss(MAX_VALID_CD_SEC))
+        return None
+    if claim_history:
+        expected_rem = min(CHEST_COOLDOWN_SEC - (now_mono - t) for t in claim_history)
+        if min_cd > max(0.0, expected_rem) + 90.0:
+            logger.warning(
+                "OCR 倒计时 %s 远大于上次领取推算剩余时间 %s，已忽略本次智能休眠，改用常规间隔检测。",
+                format_mmss(min_cd),
+                format_mmss(int(max(0.0, expected_rem))),
+            )
+            return None
+    return min_cd
+
+
+def sleep_until(wake_ts: float) -> None:
+    """按墙钟时间分段休眠，避免系统休眠/睡眠唤醒后继续多睡。"""
+    while True:
+        remaining = wake_ts - time.time()
+        if remaining <= 0:
+            break
+        time.sleep(min(15.0, remaining))
 
 
 def setup_logging(log_file: Path, verbose: bool) -> logging.Logger:
@@ -612,9 +717,10 @@ def main() -> int:
     if args.foreground and not is_admin() and not args.dry_run:
         logger.warning("当前未以管理员权限运行。前台点击若被拦截，可改用 start_admin.bat 启动。")
 
+    claim_history: List[float] = []
     try:
         while True:
-            _, min_cd = run_check(
+            claimed, min_cd = run_check(
                 template_img=template_img,
                 anchor_img=anchor_img,
                 threshold=args.threshold,
@@ -629,12 +735,16 @@ def main() -> int:
             )
             if args.once:
                 break
+            now_mono = time.monotonic()
+            claim_history = update_claim_history(claim_history, claimed, now_mono)
+            min_cd = validate_ocr_cooldown(min_cd, claim_history, now_mono, logger)
             if min_cd is not None:
-                # 冷却结束后多等 5 秒再检；上限 35 分钟防止 OCR 误读睡太久
-                wait_sec = min(max(5, min_cd + 5), 35 * 60)
-                wake_at = (datetime.now() + timedelta(seconds=wait_sec)).strftime("%H:%M:%S")
+                # 冷却结束后多等 5 秒再检；上限 30:10 防止误读睡太久
+                wait_sec = min(max(5, min_cd + 5), CHEST_COOLDOWN_SEC + 10)
+                wake_ts = time.time() + wait_sec
+                wake_at = datetime.fromtimestamp(wake_ts).strftime("%H:%M:%S")
                 logger.info("智能休眠 %s，将于 %s 再次检测。", format_mmss(wait_sec), wake_at)
-                time.sleep(wait_sec)
+                sleep_until(wake_ts)
             else:
                 time.sleep(max(1.0, args.interval))
     except KeyboardInterrupt:
